@@ -1,4 +1,5 @@
 use super::*;
+mod rooms;
 use sha2::{Digest, Sha256};
 
 fn media_store() -> media::Media {
@@ -108,7 +109,7 @@ async fn durable_retry_delivery_and_isolation() {
     let store = Store {
         instance: "test.invalid".into(),
         media: media_store(),
-        pool: database_with_migrations("messaging", SCHEMAS)
+        pool: database_with_migrations("messaging", &SCHEMAS[..2])
             .await
             .unwrap(),
     };
@@ -153,6 +154,17 @@ async fn durable_retry_delivery_and_isolation() {
             .await
             .unwrap(),
     };
+    assert!(
+        database_with_migrations("messaging", &SCHEMAS[..2])
+            .await
+            .is_err()
+    );
+    let files = read(&store, 21, 0).await;
+    assert_eq!(
+        files.events[0].message.as_ref().unwrap().attachment,
+        upload(1, 0).attachment
+    );
+    rooms::exercise(&store).await;
     let batch = read(&store, 2, 0).await;
     assert!(!batch.more);
     assert_eq!(batch.events[0].message.as_ref(), Some(&msg));
