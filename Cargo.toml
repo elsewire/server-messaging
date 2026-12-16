@@ -1,6 +1,6 @@
 [package]
 name = "server-messaging"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 license = "AGPL-3.0-only"
@@ -12,3 +12,7 @@ prost = "0.14"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 server-runtime = { path = "../server-core/runtime", features = ["database"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring"] }
+object_store = { version = "0.12.5", default-features = false, features = ["aws", "tls-webpki-roots"] }
+futures-util = "0.3"
+sha2 = "0.11"
+url = "2"
