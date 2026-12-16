@@ -1,4 +1,13 @@
 use super::*;
+use sha2::{Digest, Sha256};
+
+fn media_store() -> media::Media {
+    media::Media {
+        objects: std::sync::Arc::new(object_store::memory::InMemory::new()),
+        quota: 262145,
+        file_limit: 300000,
+    }
+}
 
 fn user(id: u64) -> api::Profile {
     api::Profile {
@@ -52,6 +61,7 @@ fn positive_database_ids_only() {
 async fn reject_forged_or_unbounded_requests_before_storage() {
     let store = Store {
         instance: "test.invalid".into(),
+        media: media_store(),
         pool: PgPool::connect_lazy("postgres://localhost").unwrap(),
     };
     let mut forged = send(1, 2, "hello", 1);
@@ -88,10 +98,36 @@ async fn durable_retry_delivery_and_isolation() {
         std::env::var("EW_TEST_DATABASE").as_deref(),
         Ok("disposable")
     );
+    let initial = server_runtime::database("messaging", SCHEMAS[0])
+        .await
+        .unwrap();
+    sqlx::query("WITH old AS (INSERT INTO messages(sender,recipient,sender_username,recipient_username,request_id,body) VALUES(100,101,'old','user',$1,'legacy') RETURNING id)
+        INSERT INTO inbox_events(account,message_id,delivery) SELECT 100,id,false FROM old")
+        .bind(vec![1u8;16]).execute(&initial).await.unwrap();
+    initial.close().await;
     let store = Store {
         instance: "test.invalid".into(),
-        pool: database("messaging", SCHEMA).await.unwrap(),
+        media: media_store(),
+        pool: database_with_migrations("messaging", SCHEMAS)
+            .await
+            .unwrap(),
     };
+    assert!(
+        server_runtime::database("messaging", SCHEMAS[0])
+            .await
+            .is_err()
+    );
+    let legacy = read(&store, 100, 0).await;
+    assert_eq!(legacy.events[0].message.as_ref().unwrap().text, "legacy");
+    assert!(
+        legacy.events[0]
+            .message
+            .as_ref()
+            .unwrap()
+            .attachment
+            .is_none()
+    );
+    media_flow(&store).await;
     let (a, b) = tokio::join!(
         store.dispatch(send(1, 2, "hello", 1)),
         store.dispatch(send(1, 2, "hello", 1))
@@ -112,7 +148,10 @@ async fn durable_retry_delivery_and_isolation() {
     store.pool.close().await;
     let store = Store {
         instance: "test.invalid".into(),
-        pool: database("messaging", SCHEMA).await.unwrap(),
+        media: media_store(),
+        pool: database_with_migrations("messaging", SCHEMAS)
+            .await
+            .unwrap(),
     };
     let batch = read(&store, 2, 0).await;
     assert!(!batch.more);
@@ -180,5 +219,161 @@ async fn durable_retry_delivery_and_isolation() {
     assert_eq!(
         read(&store, 1, second.events[0].cursor).await.events.len(),
         1
+    );
+}
+
+fn upload(id: u8, offset: u64) -> api::Upload {
+    let mut data = vec![7; 262144];
+    data.push(9);
+    api::Upload {
+        recipient: user(21).account,
+        request_id: vec![id; 16],
+        attachment: Some(api::Attachment {
+            filename: "two chunks.txt".into(),
+            mime: "text/plain".into(),
+            size: data.len() as u64,
+            sha256: Sha256::digest(&data).to_vec(),
+        }),
+        data: if offset == 0 {
+            data[..262144].to_vec()
+        } else {
+            vec![9]
+        },
+        offset,
+        text: String::new(),
+    }
+}
+
+fn forward(part: api::Upload) -> Forward {
+    let mut f = send(20, 21, "", 1);
+    f.request.as_mut().unwrap().op = Some(Op::Upload(part));
+    f
+}
+
+async fn reserved(store: &Store) -> i64 {
+    sqlx::query_scalar("SELECT COALESCE((SELECT reserved FROM media_usage WHERE sender=20),0)")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+}
+
+async fn media_flow(store: &Store) {
+    let mut tiny = store.clone();
+    tiny.media.quota -= 1;
+    assert_eq!(
+        tiny.dispatch(forward(upload(1, 0))).await,
+        Err(Fault::QuotaExceeded)
+    );
+    let mut wrong_file = upload(1, 262144);
+    wrong_file.offset = 0;
+    wrong_file.attachment.as_mut().unwrap().size = 1;
+    assert_eq!(
+        store.dispatch(forward(wrong_file)).await,
+        Err(Fault::Invalid)
+    );
+    assert_eq!(reserved(store).await, 0);
+
+    let part = upload(1, 0);
+    let last = upload(1, 262144);
+    assert_eq!(
+        store.dispatch(forward(last.clone())).await,
+        Err(Fault::Conflict)
+    );
+    let ok = Ok(Outcome::Ok(Empty {}));
+    let (a, b) = tokio::join!(
+        store.dispatch(forward(part.clone())),
+        store.dispatch(forward(part.clone()))
+    );
+    assert_eq!(a, ok);
+    assert_eq!(b, ok);
+    assert_eq!(reserved(store).await, 262145);
+    assert!(read(store, 21, 0).await.events.is_empty());
+    assert!(read(store, 20, 0).await.events.is_empty());
+    assert_eq!(
+        store.dispatch(send(20, 21, "conflict", 1)).await,
+        Err(Fault::Conflict)
+    );
+    assert_eq!(
+        store.dispatch(forward(upload(2, 0))).await,
+        Err(Fault::QuotaExceeded)
+    );
+    let mut wrong = part.clone();
+    wrong.data[0] = 1;
+    assert_eq!(store.dispatch(forward(wrong)).await, Err(Fault::Conflict));
+    let mut wrong = last.clone();
+    wrong.data[0] = 1;
+    assert_eq!(store.dispatch(forward(wrong)).await, Err(Fault::Invalid));
+    let (a, b) = tokio::join!(
+        store.dispatch(forward(last.clone())),
+        store.dispatch(forward(last.clone()))
+    );
+    assert_eq!(a, b);
+    let Outcome::Accepted(msg) = a.unwrap() else {
+        panic!()
+    };
+    assert_eq!(msg.attachment, part.attachment);
+    assert_eq!(store.dispatch(forward(part.clone())).await, ok);
+    assert_eq!(
+        store.dispatch(forward(last.clone())).await,
+        Ok(Outcome::Accepted(msg.clone()))
+    );
+    let file = |offset| api::Download {
+        message_id: msg.message_id,
+        offset,
+    };
+    assert_eq!(store.download(22, file(0)).await, Err(Fault::NotFound));
+    assert_eq!(store.download(21, file(1)).await, Err(Fault::Invalid));
+    for actor in [20, 21] {
+        let batch = read(store, actor, 0).await;
+        assert!(!batch.more);
+        assert_eq!(batch.events[0].message.as_ref(), Some(&msg));
+        assert_eq!(
+            store.download(actor, file(262144)).await,
+            Ok(Outcome::Chunk(api::Chunk { data: vec![9] }))
+        );
+    }
+    assert_eq!(
+        store.dispatch(forward(upload(2, 0))).await,
+        Err(Fault::QuotaExceeded)
+    );
+    let mut more = store.clone();
+    more.media.quota *= 2;
+    let (a, b) = tokio::join!(
+        more.dispatch(forward(upload(2, 0))),
+        more.dispatch(forward(upload(3, 0)))
+    );
+    let full = Err(Fault::QuotaExceeded);
+    assert!((a == ok && b == full) || (a == full && b == ok));
+    assert_eq!(reserved(store).await, 2 * 262145);
+    sqlx::query("UPDATE uploads SET expires_at=now()-interval '1 hour'")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(store.expire_one(), store.expire_one());
+    assert_ne!(a.unwrap(), b.unwrap());
+    assert!(!store.expire_one().await.unwrap());
+    assert_eq!(reserved(store).await, 262145);
+    assert_eq!(more.dispatch(forward(upload(4, 0))).await, ok);
+    assert_eq!(
+        store.download(21, file(0)).await,
+        Ok(Outcome::Chunk(api::Chunk { data: part.data }))
+    );
+    let upload_id: i64 = sqlx::query_scalar("SELECT id FROM uploads WHERE message_id=$1")
+        .bind(msg.message_id as i64)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    let key = object_store::path::Path::from(format!("media/v1/{upload_id}/262144"));
+    for bytes in [vec![8], vec![9, 0]] {
+        store.media.objects.put(&key, bytes.into()).await.unwrap();
+        assert_eq!(
+            store.download(21, file(262144)).await,
+            Err(Fault::Unavailable)
+        );
+    }
+    store.media.objects.delete(&key).await.unwrap();
+    assert_eq!(
+        store.download(21, file(262144)).await,
+        Err(Fault::Unavailable)
     );
 }
