@@ -1,16 +1,20 @@
-//! Durable one-to-one cloud text and per-account catch-up streams.
+//! Durable one-to-one cloud messages and per-account catch-up streams.
 use axum::{Router, body::Bytes, extract::State, response::Response, routing::post};
 use elsewire_protocol::{
     self as api, AccountId, Batch, Empty, Event, request::Op, response::Result as Outcome,
 };
 use prost::Message as _;
-use server_runtime::{Fault, Forward, Parties, Reply, database, reply, serve_private, setting};
+use server_runtime::{
+    Fault, Forward, Parties, Reply, database_with_migrations, reply, serve_private, setting,
+};
 use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgRow};
 use std::{
     io,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::Instant,
 };
+
+mod media;
 
 static ACCEPTED: AtomicU64 = AtomicU64::new(0);
 static RETRIES: AtomicU64 = AtomicU64::new(0);
@@ -33,6 +37,7 @@ fn metrics() -> String {
 struct Store {
     pool: PgPool,
     instance: String,
+    media: media::Media,
 }
 
 fn positive(id: u64) -> Result<i64, Fault> {
@@ -50,6 +55,23 @@ async fn lock_inbox(tx: &mut Transaction<'_, Postgres>, id: i64) -> Result<(), F
         .execute(&mut **tx)
         .await?;
     Ok(())
+}
+
+struct Direct {
+    sender: i64,
+    target: i64,
+    from: String,
+    to: String,
+    send: api::Send,
+}
+
+async fn lock_pair(
+    tx: &mut Transaction<'_, Postgres>,
+    sender: i64,
+    target: i64,
+) -> Result<(), Fault> {
+    lock_inbox(tx, sender.min(target)).await?;
+    lock_inbox(tx, sender.max(target)).await
 }
 
 impl Store {
@@ -79,6 +101,11 @@ impl Store {
             text: row.try_get("body")?,
             accepted_at_ms: row.try_get("accepted_ms")?,
             delivered: row.try_get("delivered")?,
+            attachment: row
+                .try_get::<Option<&[u8]>, _>("attachment")?
+                .map(api::Attachment::decode)
+                .transpose()
+                .map_err(|_| Fault::Unavailable)?,
         })
     }
 
@@ -110,33 +137,69 @@ impl Store {
                 {
                     return Err(Fault::Invalid);
                 }
-                self.send(sender, target, actor.username, peer.username, send)
+                let mut tx = self.pool.begin().await?;
+                lock_pair(&mut tx, sender, target).await?;
+                // Upload reservations and plain messages share a sender's retry namespace.
+                if sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM uploads WHERE sender=$1 AND request_id=$2)",
+                )
+                .bind(sender)
+                .bind(&send.request_id)
+                .fetch_one(&mut *tx)
+                .await?
+                {
+                    return Err(Fault::Conflict);
+                }
+                self.accept(
+                    tx,
+                    Direct {
+                        sender,
+                        target,
+                        from: actor.username,
+                        to: peer.username,
+                        send,
+                    },
+                    None,
+                )
+                .await
+            }
+            Some(Op::Upload(upload)) => {
+                let peer = recipient.ok_or(Fault::NotFound)?;
+                let target = self.local_id(peer.account.as_ref())?;
+                if upload.recipient != peer.account || sender == target {
+                    return Err(Fault::Invalid);
+                }
+                self.upload(sender, target, actor.username, peer.username, upload)
                     .await
             }
+            Some(Op::Download(query)) => self.download(sender, query).await,
             Some(Op::CatchUp(query)) => self.catch_up(sender, query).await,
             Some(Op::Delivered(report)) => self.deliver(sender, positive(report.message_id)?).await,
             _ => Err(Fault::Invalid),
         }
     }
 
-    async fn send(
+    async fn accept(
         &self,
-        sender: i64,
-        target: i64,
-        from: String,
-        to: String,
-        send: api::Send,
+        mut tx: Transaction<'_, Postgres>,
+        direct: Direct,
+        upload: Option<(i64, api::Attachment)>,
     ) -> Reply {
         let started = Instant::now();
-        let mut tx = self.pool.begin().await?;
-        lock_inbox(&mut tx, sender.min(target)).await?;
-        lock_inbox(&mut tx, sender.max(target)).await?;
+        let Direct {
+            sender,
+            target,
+            from,
+            to,
+            send,
+        } = direct;
+        let attachment = upload.as_ref().map(|(_, file)| file.encode_to_vec());
         // Only a new message emits events. Return the inserted row directly so a
         // normal send needs no follow-up read while both inbox locks are held.
         let inserted = sqlx::query(
             "WITH accepted AS (
-                INSERT INTO messages (sender,recipient,sender_username,recipient_username,request_id,body)
-                VALUES ($1,$2,$3,$4,$5,$6)
+                INSERT INTO messages (sender,recipient,sender_username,recipient_username,request_id,body,attachment)
+                VALUES ($1,$2,$3,$4,$5,$6,$7)
                 ON CONFLICT (sender,request_id) DO NOTHING RETURNING *
              ), posted AS (
                 INSERT INTO inbox_events (account,message_id,delivery)
@@ -152,6 +215,7 @@ impl Store {
         .bind(to)
         .bind(&send.request_id)
         .bind(&send.text)
+        .bind(&attachment)
         .fetch_optional(&mut *tx)
         .await?;
         let message = if let Some(row) = &inserted {
@@ -167,11 +231,28 @@ impl Store {
             .fetch_one(&mut *tx)
             .await?;
             let previous = self.message(&row)?;
-            if previous.text != send.text || previous.recipient != send.recipient {
+            if previous.text != send.text
+                || previous.recipient != send.recipient
+                || previous.attachment.as_ref() != upload.as_ref().map(|(_, file)| file)
+            {
                 return Err(Fault::Conflict);
             }
             previous
         };
+        if let (Some((id, _)), Some(_)) = (upload, &inserted) {
+            // Publish the verified final chunk and both inbox events together.
+            let linked = sqlx::query(
+                "UPDATE uploads SET received=size, hash_state=NULL, message_id=$1
+                 WHERE id=$2 AND message_id IS NULL AND NOT expiring",
+            )
+            .bind(positive(message.message_id)?)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            if linked.rows_affected() == 0 {
+                return Err(Fault::Conflict);
+            }
+        }
         // Persist both the message and replay events before returning acceptance.
         tx.commit().await?;
         if inserted.is_some() {
@@ -252,14 +333,19 @@ async fn endpoint(State(store): State<Store>, body: Bytes) -> Response {
     })
 }
 
-const SCHEMA: &str = include_str!("../migrations/0001_cloud.sql");
+const SCHEMAS: &[&str] = &[
+    include_str!("../migrations/0001_cloud.sql"),
+    include_str!("../migrations/0002_media.sql"),
+];
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let store = Store {
         instance: setting("EW_INSTANCE")?,
-        pool: database("messaging", SCHEMA).await?,
+        media: media::Media::configured()?,
+        pool: database_with_migrations("messaging", SCHEMAS).await?,
     };
+    tokio::spawn(store.clone().expire_uploads());
     let app = Router::new()
         .route("/v1", post(endpoint))
         .with_state(store.clone());
