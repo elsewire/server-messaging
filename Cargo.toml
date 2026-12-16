@@ -1,0 +1,14 @@
+[package]
+name = "server-messaging"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-only"
+
+[dependencies]
+elsewire-protocol = { path = "../protocol" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+prost = "0.14"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+server-runtime = { path = "../server-core/runtime", features = ["database"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring"] }
