@@ -1,4 +1,4 @@
-//! Durable one-to-one cloud messages and per-account catch-up streams.
+//! Durable direct messages, inbox streams and private rooms.
 use axum::{Router, body::Bytes, extract::State, response::Response, routing::post};
 use elsewire_protocol::{
     self as api, AccountId, Batch, Empty, Event, request::Op, response::Result as Outcome,
@@ -15,6 +15,7 @@ use std::{
 };
 
 mod media;
+mod rooms;
 
 static ACCEPTED: AtomicU64 = AtomicU64::new(0);
 static RETRIES: AtomicU64 = AtomicU64::new(0);
@@ -125,6 +126,10 @@ impl Store {
         let actor = actor.ok_or(Fault::Unauthenticated)?;
         let sender = self.local_id(actor.account.as_ref())?;
         match request.op {
+            Some(Op::Community(input)) => {
+                self.community(sender, actor.username, recipient, input)
+                    .await
+            }
             Some(Op::Send(send)) => {
                 let peer = recipient.ok_or(Fault::NotFound)?;
                 let target = self.local_id(peer.account.as_ref())?;
@@ -336,6 +341,7 @@ async fn endpoint(State(store): State<Store>, body: Bytes) -> Response {
 const SCHEMAS: &[&str] = &[
     include_str!("../migrations/0001_cloud.sql"),
     include_str!("../migrations/0002_media.sql"),
+    include_str!("../migrations/0003_rooms.sql"),
 ];
 
 #[tokio::main]
