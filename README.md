@@ -1,6 +1,6 @@
 # Elsewire Messaging
 
-Messaging stores direct messages and per-account event streams in PostgreSQL for a single Elsewire 0.2.0 instance. File contents live in a private S3-compatible bucket. The operator can read messages, usernames and attachments.
+Messaging stores direct messages and per-account event streams in PostgreSQL for a single Elsewire 0.3.0 instance. File contents live in a private S3-compatible bucket. The operator can read messages, usernames and attachments.
 
 Messaging trusts participant IDs from [Core](https://github.com/elsewire/server-core) over mutual TLS at `POST /v1`. Issue client certificates only to Core. Messaging receives no session tokens.
 
@@ -63,9 +63,13 @@ Use [Standalone](https://github.com/elsewire/standalone) for the local demo. To 
 
 Use an isolated local database connection or verified TLS. When moving the service, keep the same instance name, database and bucket. Update Core's `EW_MESSAGING_URL` to match the server certificate.
 
+### Upgrade from 0.2.0
+
+Keep the existing bucket and database. Follow the [Standalone upgrade guide](https://github.com/elsewire/standalone/tree/v0.3.0#upgrade-from-020) to migrate Identity before resuming clients.
+
 ### Upgrade from 0.1.0
 
-Stop older Messaging processes and back up the database and instance state before upgrading. Configure the private bucket before starting 0.2.0. Startup applies the [media migration](migrations/0002_media.sql) under a database lock and preserves text messages and cursors. Older binaries refuse the upgraded schema. Restore a consistent backup to roll back. From 0.2.0 onward, back up PostgreSQL and the bucket together. See the [Standalone upgrade guide](https://github.com/elsewire/standalone#upgrade-from-010) for the full sequence and client requirements.
+Stop older Messaging processes and back up the database and instance state before upgrading. Configure the private bucket before starting 0.2.0. Startup applies the [media migration](migrations/0002_media.sql) under a database lock and preserves text messages and cursors. Older binaries refuse the upgraded schema. Restore a consistent backup to roll back. From 0.2.0 onward, back up PostgreSQL and the bucket together. See the [Standalone upgrade guide](https://github.com/elsewire/standalone/tree/v0.2.0#upgrade-from-010) for the full sequence and client requirements.
 
 ### Health and metrics
 
