@@ -1,6 +1,6 @@
 # Elsewire Messaging
 
-Messaging stores direct messages and per-account event streams in PostgreSQL for a single Elsewire 0.3.0 instance. File contents live in a private S3-compatible bucket. The operator can read messages, usernames and attachments.
+Messaging stores direct messages, inbox events, private groups and channels in PostgreSQL for a single Elsewire 0.4.0 instance. File contents live in a private S3-compatible bucket. The operator can read messages, usernames and attachments.
 
 Messaging trusts participant IDs from [Core](https://github.com/elsewire/server-core) over mutual TLS at `POST /v1`. Issue client certificates only to Core. Messaging receives no session tokens.
 
@@ -11,6 +11,24 @@ A text send contains an instance-qualified recipient, 1–4,096 UTF-8 bytes of n
 A single SQL statement writes a new message and both inbox events. Acceptance follows commit. Writers lock the affected inboxes in numeric order before assigning cursors. This prevents a catch-up page from skipping a concurrent commit. Catch-up returns up to 100 events, default 50. Apply events by message ID and advance the cursor in the same client transaction.
 
 Only the recipient can confirm delivery. Its first confirmation adds a delivery event to the sender's stream. Retries have no further effect. A replay may already reflect delivery. A delivery confirmation does not indicate that the message was read.
+
+## Groups and channels
+
+Each room has one permanent owner. The creator becomes the owner. An account can belong to 64 rooms, including those it owns. A room holds up to 64 accounts. Only local accounts can join.
+
+| Role | Post in a group | Post in a channel | Delete posts | Manage members |
+| --- | --- | --- | --- | --- |
+| Owner | Yes | Yes | Any | Add members, promote, demote and remove |
+| Admin | Yes | Yes | Own posts and posts by accounts currently ranked Member | Remove accounts ranked Member |
+| Member | Yes | No | Own posts | None |
+
+Owners add accounts as members before promoting them. Membership takes effect without an invitation prompt. Owners can add former members again. Members and admins can leave by targeting their own account with `SetMember` and role `REMOVED`. Owners cannot leave. All other changes to one's own role are invalid.
+
+List and leave return active rooms by descending room ID. Open and other successful changes return the active roster and the latest 64 visible posts in ascending ID order. Usernames are snapshots taken when membership is set or a post is accepted. Use account IDs for moderation. Refresh the room to see changes. Room actions produce no direct inbox events or receipts.
+
+New members can read recent history. Removal blocks future access from every session of the removed account. Previous posts remain visible unless deleted. Removal and deletion cannot retract copies already received. The operator can read room data.
+
+Titles allow 1–128 UTF-8 bytes after trimming. Posts allow 1–4,096 UTF-8 bytes. Both reject blank values and NUL characters. Create and post each use a separate 16-byte request ID per actor. Retry a lost reply with the same ID and payload to receive a fresh snapshot, subject to current permissions. Changed requests return `conflict`. Deletion clears the post body and keeps its ID, author, timestamp, request ID and SHA-256 digest so retries cannot recreate it.
 
 ## File transfers
 
@@ -30,7 +48,7 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The database test covers the 0.1.0 upgrade, concurrent retries, conflicts, reconnects, cursor ordering, quota, expiration and third-party denial. It uses an in-memory object store. Exercise a real S3 backend with Standalone. Use a fresh disposable PostgreSQL database on a local socket. The example assumes the current PostgreSQL role and the default socket directory.
+The database test covers upgrades through schema 3, retry conflicts, reconnects, cursor ordering, quota, expiration, room permissions and concurrent membership changes. It uses an in-memory object store. Exercise a real S3 backend with Standalone. Use a fresh disposable PostgreSQL database on a local socket. The example assumes the current PostgreSQL role and the default socket directory.
 
 ```sh
 (
@@ -63,6 +81,10 @@ Use [Standalone](https://github.com/elsewire/standalone) for the local demo. To 
 
 Use an isolated local database connection or verified TLS. When moving the service, keep the same instance name, database and bucket. Update Core's `EW_MESSAGING_URL` to match the server certificate.
 
+### Upgrade from 0.3.0
+
+Follow the [Standalone upgrade guide](https://github.com/elsewire/standalone/tree/v0.4.0#upgrade-from-030). Stop all writers and back up PostgreSQL and the entire instance state, including the bucket and Identity key, together. Startup applies the [room migration](migrations/0003_rooms.sql) under the schema lock. Schema 3 adds room tables and indexes without changing direct messages, inbox events or uploads. Earlier binaries refuse schema 3. Restore a consistent backup to roll back.
+
 ### Upgrade from 0.2.0
 
 Keep the existing bucket and database. Follow the [Standalone upgrade guide](https://github.com/elsewire/standalone/tree/v0.3.0#upgrade-from-020) to migrate Identity before resuming clients.
@@ -73,7 +95,7 @@ Stop older Messaging processes and back up the database and instance state befor
 
 ### Health and metrics
 
-The private admin listener exposes `GET /healthz` for database connectivity. Verify object storage separately with an authenticated upload and download. `GET /metrics` counts accepted sends, retries and first delivery confirmations. Divide the increase in acceptance microseconds by newly accepted sends for mean write latency. Divide the increase in delivery milliseconds by new confirmations for mean delivery delay. Offline time is included. If confirmations stall, check recipient catch-up and database connectivity before resending.
+The private admin listener exposes `GET /healthz` for database connectivity. Verify object storage separately with an authenticated upload and download. `GET /metrics` counts accepted direct sends, retries and first delivery confirmations. Divide the increase in acceptance microseconds by newly accepted sends for mean write latency. Divide the increase in delivery milliseconds by new confirmations for mean delivery delay. Offline time is included. If confirmations stall, check recipient catch-up and database connectivity before resending.
 
 ## Contributing
 
