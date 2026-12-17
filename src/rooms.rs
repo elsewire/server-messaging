@@ -1,4 +1,7 @@
-use super::{Fault, Outcome, PgRow, Postgres, Reply, Row, Store, Transaction, api, positive};
+use super::{
+    BEGIN_READ_COMMITTED, Fault, Outcome, PgRow, Postgres, Reply, Row, Store, Transaction, api,
+    positive,
+};
 use api::{CommunityResult, Room, RoomKind, RoomRole as Role, community_request::Action};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
@@ -41,10 +44,7 @@ impl Store {
                 {
                     return Err(Fault::Invalid);
                 }
-                let mut tx = self
-                    .pool
-                    .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-                    .await?;
+                let mut tx = self.pool.begin_with(BEGIN_READ_COMMITTED).await?;
                 let id = create_room(&mut tx, actor, &username, &create).await?;
                 let room = lock_room(&mut tx, id, actor, false).await?;
                 return self.detail(tx, room).await;
@@ -83,10 +83,7 @@ impl Store {
             ),
         };
 
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?;
+        let mut tx = self.pool.begin_with(BEGIN_READ_COMMITTED).await?;
         let room = lock_room(&mut tx, id, actor, !matches!(change, Change::Open)).await?;
         match change {
             Change::Open => {}

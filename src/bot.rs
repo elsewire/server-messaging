@@ -5,7 +5,7 @@ use server_runtime::{
     bot::{MAX_ID, MessagingReply, MessagingRequest, Poll, messaging_request::Action},
     protobuf,
 };
-use sqlx::Acquire;
+use sqlx::Connection;
 
 pub(super) async fn endpoint(State(store): State<Store>, body: Bytes) -> Response {
     let result = match MessagingRequest::decode(body) {
@@ -85,10 +85,22 @@ impl Store {
             return Err(Fault::Invalid);
         }
         let mut connection = self.pool.acquire().await?;
-        if poll.offset != 0 {
+        // Confirmations only advance. A committed cursor covering offset - 1
+        // proves this poll cannot acknowledge anything, even with a concurrent
+        // sender. An empty feed alone would not prove it for a future offset.
+        let advance = poll.offset > 1
+            && !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM bot_offsets WHERE bot=$1 AND confirmed >= $2)",
+            )
+            .bind(bot)
+            .bind(poll.offset as i64 - 1)
+            .fetch_one(&mut *connection)
+            .await?;
+        if advance {
             // Confirm existing updates strictly below offset, including on an
             // empty page. Never let a large offset suppress future arrivals.
-            let mut tx = connection.begin().await?;
+            let mut tx = connection.begin_with(BEGIN_READ_COMMITTED).await?;
+            bound_statements(&mut tx).await?;
             lock_inbox(&mut tx, bot).await?;
             sqlx::query(
                 "INSERT INTO bot_offsets (bot, confirmed)

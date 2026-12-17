@@ -45,16 +45,8 @@ impl Store {
         target: i64,
         send: SecretSend,
     ) -> Reply {
-        let mut tx = self.pool.begin().await?;
-        // A dropped HTTP future alone cannot release a backend waiting for a
-        // lock. Bound each statement in PostgreSQL and keep tighter site limits.
-        sqlx::query(
-            "SELECT set_config('statement_timeout', '2s', true)
-             WHERE current_setting('statement_timeout')::interval
-                   NOT BETWEEN interval '1 ms' AND interval '2 s'",
-        )
-        .execute(&mut *tx)
-        .await?;
+        let mut tx = self.pool.begin_with(BEGIN_READ_COMMITTED).await?;
+        bound_statements(&mut tx).await?;
         // Only the recipient polls these IDs. Serialize allocation with commit
         // for its inbox so a page can never skip a slower, lower ID.
         lock_inbox(&mut tx, target).await?;

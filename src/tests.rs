@@ -132,6 +132,7 @@ async fn durable_retry_delivery_and_isolation() {
             .is_none()
     );
     media_flow(&store).await;
+    pending_reservation(&store).await;
     let (a, b) = tokio::join!(
         store.dispatch(send(1, 2, "hello", 1)),
         store.dispatch(send(1, 2, "hello", 1))
@@ -277,6 +278,56 @@ fn forward(part: api::Upload) -> Forward {
     let mut f = send(20, 21, "", 1);
     f.request.as_mut().unwrap().op = Some(Op::Upload(part));
     f
+}
+
+async fn pending_reservation(store: &Store) {
+    // A repeatable snapshot taken before acquiring the sender lock would
+    // allow the text and the pending upload to claim the same request ID.
+    let text = Store {
+        pool: sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with((*store.pool.connect_options()).clone())
+            .await
+            .unwrap(),
+        ..store.clone()
+    };
+    sqlx::query("SET default_transaction_isolation='repeatable read'")
+        .execute(&text.pool)
+        .await
+        .unwrap();
+    let mut tx = store.pool.begin().await.unwrap();
+    lock_inbox(&mut tx, 30).await.unwrap();
+    let part = upload(1, 0);
+    sqlx::query(
+        "WITH quota AS (INSERT INTO media_usage VALUES (30,262145) RETURNING sender)
+         INSERT INTO uploads(sender,recipient,request_id,attachment,caption,size)
+         SELECT sender,21,$1,$2,'',262145 FROM quota",
+    )
+    .bind(part.request_id)
+    .bind(part.attachment.unwrap().encode_to_vec())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let commit = async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory'
+             AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tx.commit().await.unwrap();
+    };
+    let race = async { tokio::join!(text.dispatch(send(30, 21, "conflict", 1)), commit) };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), race)
+        .await
+        .unwrap();
+    assert_eq!(result, Err(Fault::Conflict));
+    assert!(read(store, 30, 0).await.events.is_empty());
+    text.pool.close().await;
 }
 
 async fn reserved(store: &Store) -> i64 {
