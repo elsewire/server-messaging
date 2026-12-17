@@ -317,6 +317,7 @@ impl Store {
             Direct {
                 sender,
                 target,
+                bot: BotRole::Neither,
                 from,
                 to,
                 send,
@@ -324,6 +325,7 @@ impl Store {
             Some((id, file)),
         )
         .await
+        .map(Outcome::Accepted)
     }
 
     pub(super) async fn download(&self, actor: i64, query: api::Download) -> Reply {
