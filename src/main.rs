@@ -16,6 +16,7 @@ use std::{
 
 mod media;
 mod rooms;
+mod secret;
 
 static ACCEPTED: AtomicU64 = AtomicU64::new(0);
 static RETRIES: AtomicU64 = AtomicU64::new(0);
@@ -126,6 +127,7 @@ impl Store {
         let actor = actor.ok_or(Fault::Unauthenticated)?;
         let sender = self.local_id(actor.account.as_ref())?;
         match request.op {
+            Some(Op::Secret(input)) => self.secret(sender, recipient, input).await,
             Some(Op::Community(input)) => {
                 self.community(sender, actor.username, recipient, input)
                     .await
@@ -342,6 +344,7 @@ const SCHEMAS: &[&str] = &[
     include_str!("../migrations/0001_cloud.sql"),
     include_str!("../migrations/0002_media.sql"),
     include_str!("../migrations/0003_rooms.sql"),
+    include_str!("../migrations/0004_secret.sql"),
 ];
 
 #[tokio::main]

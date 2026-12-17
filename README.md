@@ -1,16 +1,24 @@
 # Elsewire Messaging
 
-Messaging stores direct messages, inbox events, private groups and channels in PostgreSQL for a single Elsewire 0.4.0 instance. File contents live in a private S3-compatible bucket. The operator can read messages, usernames and attachments.
+Messaging stores direct messages, inbox events, private groups, channels and Secret Chat envelopes in PostgreSQL for a single Elsewire 0.6.0 instance. File contents live in a private S3-compatible bucket. The operator can read cloud messages, usernames and attachments.
 
 Messaging trusts participant IDs from [Core](https://github.com/elsewire/server-core) over mutual TLS at `POST /v1`. Issue client certificates only to Core. Messaging receives no session tokens.
 
 ## Delivery contract
 
-A text send contains an instance-qualified recipient, 1–4,096 UTF-8 bytes of nonblank text without NUL characters and a 16-byte request ID. An attachment can have an empty caption. Self-sends and remote recipients are rejected. Text and file sends share the same request IDs per sender. Identical retries return the original message ID. Reusing the key with a different recipient or body fails.
+A cloud text send contains an instance-qualified recipient, 1–4,096 UTF-8 bytes of nonblank text without NUL characters and a 16-byte request ID. An attachment can have an empty caption. Self-sends and remote recipients are rejected. Text and file sends share the same request IDs per sender. Identical retries return the original message ID. Reusing the key with a different recipient or body fails.
 
 A single SQL statement writes a new message and both inbox events. Acceptance follows commit. Writers lock the affected inboxes in numeric order before assigning cursors. This prevents a catch-up page from skipping a concurrent commit. Catch-up returns up to 100 events, default 50. Apply events by message ID and advance the cursor in the same client transaction.
 
 Only the recipient can confirm delivery. Its first confirmation adds a delivery event to the sender's stream. Retries have no further effect. A replay may already reflect delivery. A delivery confirmation does not indicate that the message was read.
+
+## Secret Chats
+
+[Secret Chat envelopes](https://github.com/elsewire/protocol#secret-chats) use a separate table and cursor. Core supplies the authenticated account and a mailbox specific to the login. Polls match both fields and return at most 50 envelopes, oldest first. Pages can be shorter to stay within 512 KiB. Follow `more` until it is false.
+
+Sending locks the recipient inbox until commit so concurrent sends cannot leave gaps behind a committed cursor. An identical retry from the same account and mailbox succeeds without adding a row. Changing the recipient, mailbox or ciphertext while reusing that request ID returns `conflict`.
+
+Clients encrypt and authenticate the contents. The service sees participant IDs, mailbox addresses, request IDs, envelope sizes and traffic timing. It accepts opaque data for any correctly sized mailbox on a valid peer account, including an expired address. Acceptance confirms storage only. Server-side revocation or expiry blocks new authorizations for that login. Envelopes remain in PostgreSQL and backups. This preview has no automatic expiry or envelope storage quota.
 
 ## Groups and channels
 
@@ -48,7 +56,7 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The database test covers upgrades through schema 3, retry conflicts, reconnects, cursor ordering, quota, expiration, room permissions and concurrent membership changes. It uses an in-memory object store. Exercise a real S3 backend with Standalone. Use a fresh disposable PostgreSQL database on a local socket. The example assumes the current PostgreSQL role and the default socket directory.
+The database test covers upgrades through schema 4, mailbox isolation, retry conflicts, reconnects, cursor ordering, quota, expiration, room permissions and concurrent membership changes. It uses an in-memory object store. Exercise a real S3 backend with Standalone. Use a fresh disposable PostgreSQL database on a local socket. The example assumes the current PostgreSQL role and the default socket directory.
 
 ```sh
 (
@@ -81,6 +89,12 @@ Use [Standalone](https://github.com/elsewire/standalone) for the local demo. To 
 
 Use an isolated local database connection or verified TLS. When moving the service, keep the same instance name, database and bucket. Update Core's `EW_MESSAGING_URL` to match the server certificate.
 
+### Upgrade to 0.6.0
+
+The 0.4.0 and 0.5.0 stacks both use Messaging schema 3. Follow the [Standalone migration steps](https://github.com/elsewire/standalone/tree/v0.6.0#upgrade-to-060). Do not use `upgrade.py` for this change.
+
+Stop writers and back up both databases, the bucket and instance state together. Install the matching 0.6.0 services. On startup Messaging applies the [envelope migration](migrations/0004_secret.sql) under the schema lock. Schema 4 adds a table and indexes while preserving room data, cloud history, cursors and uploads. Identity remains at schema 2. Earlier Messaging binaries refuse schema 4. Rolling back requires a consistent backup and loses writes made since that backup.
+
 ### Upgrade from 0.3.0
 
 Follow the [Standalone upgrade guide](https://github.com/elsewire/standalone/tree/v0.4.0#upgrade-from-030). Stop all writers and back up PostgreSQL and the entire instance state, including the bucket and Identity key, together. Startup applies the [room migration](migrations/0003_rooms.sql) under the schema lock. Schema 3 adds room tables and indexes without changing direct messages, inbox events or uploads. Earlier binaries refuse schema 3. Restore a consistent backup to roll back.
@@ -95,7 +109,7 @@ Stop older Messaging processes and back up the database and instance state befor
 
 ### Health and metrics
 
-The private admin listener exposes `GET /healthz` for database connectivity. Verify object storage separately with an authenticated upload and download. `GET /metrics` counts accepted direct sends, retries and first delivery confirmations. Divide the increase in acceptance microseconds by newly accepted sends for mean write latency. Divide the increase in delivery milliseconds by new confirmations for mean delivery delay. Offline time is included. If confirmations stall, check recipient catch-up and database connectivity before resending.
+The private admin listener exposes `GET /healthz` for database connectivity. Verify object storage separately with an authenticated upload and download. `GET /metrics` counts accepted cloud direct sends, retries and first delivery confirmations. Divide the increase in acceptance microseconds by newly accepted sends for mean write latency. Divide the increase in delivery milliseconds by new confirmations for mean delivery delay. Offline time is included. If confirmations stall, check recipient catch-up and database connectivity before resending.
 
 ## Contributing
 
