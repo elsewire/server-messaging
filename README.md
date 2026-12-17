@@ -1,10 +1,10 @@
 # Elsewire Messaging
 
-Messaging stores direct messages, inbox events, private groups, channels and Secret Chat envelopes in PostgreSQL for a single Elsewire 0.9.0 instance. File contents live in a private S3-compatible bucket. The operator can read cloud messages, usernames and attachments.
+Messaging stores direct messages, inbox events, private groups, channels and Secret Chat envelopes in PostgreSQL for a single Elsewire 1.0.0 instance. File contents live in a private S3-compatible bucket. The operator can read cloud messages, usernames and attachments.
 
-Messaging trusts participant IDs from [Core](https://github.com/elsewire/server-core) over mutual TLS at `POST /v1`. Issue client certificates only to Core. Messaging receives no session tokens.
+Messaging trusts participant IDs from [Core](https://github.com/elsewire/server-core/tree/v1.0.0) over mutual TLS at `POST /v1`. Issue client certificates only to Core. Messaging receives no session tokens.
 
-[Voice calls](https://github.com/elsewire/server-core/tree/v0.9.0#voice-relay) stay outside Messaging. Core holds signaling and relayed audio packets in memory. Calls create no envelope rows, inbox events, delivery receipts or objects in the bucket.
+[Voice calls](https://github.com/elsewire/server-core/tree/v1.0.0#voice-relay) stay outside Messaging. Core holds signaling and relayed audio packets in memory. Calls create no envelope rows, inbox events, delivery receipts or objects in the bucket.
 
 ## Delivery contract
 
@@ -12,7 +12,9 @@ A cloud text send contains an instance-qualified recipient, 1–4,096 UTF-8 byte
 
 A single SQL statement writes a new message and both inbox events. Acceptance follows commit. Writers lock the affected inboxes in numeric order before assigning cursors. This prevents a catch-up page from skipping a concurrent commit. Catch-up returns up to 100 events, default 50. Apply events by message ID and advance the cursor in the same client transaction.
 
-Direct inbox writes, upload reservations, delivery receipts and bot confirmations cap each SQL statement at two seconds after transaction setup. Shorter operator limits still apply. The limit excludes connection acquisition and independent reads. A database timeout returns `unavailable`. Retry with the original request ID and content.
+PostgreSQL limits each service statement to four seconds, including reads such as catch-up. Direct inbox writes, upload reservations, delivery receipts and bot confirmations lower that limit to two seconds after transaction setup. Shorter operator limits still apply. Connection acquisition has a separate four-second deadline. Migrations use the operator's original statement timeout.
+
+If a database timeout returns `unavailable`, retry a send with the original request ID and content. For a failed catch-up, retry from the last saved cursor.
 
 Only the recipient can confirm delivery. Its first confirmation adds a delivery event to the sender's stream. Retries have no further effect. A replay may already reflect delivery. A delivery confirmation does not indicate that the message was read.
 
@@ -20,11 +22,11 @@ Only the recipient can confirm delivery. Its first confirmation adds a delivery 
 
 Core calls `POST /internal/bot` over mutual TLS with verified local profiles. Each incoming direct cloud text to a bot creates the message, both inbox events and one update in the same transaction. The first message permits replies to that sender from that bot. Files, outgoing replies and receipts never enter the feed. Acknowledging an update keeps both the contact permission and history.
 
-[Poll and retry rules](https://github.com/elsewire/standalone/blob/v0.9.0/BOTS.md#receive-and-reply) apply across all consumers of a bot. Update IDs are increasing message IDs with possible gaps. A positive offset confirms existing updates below it under the inbox lock. Polls skip that lock and write nothing if the confirmed cursor already covers every ID below the offset. Confirmation commits before fetching the next page, even if the read later fails. A zero offset reads up to 100 unconfirmed updates without writing. Polls generate no delivery receipts. Core handles waits between reads.
+[Poll and retry rules](https://github.com/elsewire/standalone/blob/v1.0.0/BOTS.md#receive-and-reply) apply across all consumers of a bot. Update IDs are increasing message IDs with possible gaps. A positive offset confirms existing updates below it under the inbox lock. Polls skip that lock and write nothing if the confirmed cursor already covers every ID below the offset. Confirmation commits before fetching the next page, even if the read later fails. A zero offset reads up to 100 unconfirmed updates without writing. Polls generate no delivery receipts. Core handles waits between reads.
 
 ## Secret Chats
 
-[Secret Chat envelopes](https://github.com/elsewire/protocol#secret-chats) use a separate table and cursor. Core supplies the authenticated account and a mailbox specific to the login. Polls match both fields and return at most 50 envelopes, oldest first. Pages can be shorter to stay within 512 KiB. Follow `more` until it is false.
+[Secret Chat envelopes](https://github.com/elsewire/protocol/tree/v0.7.0#secret-chats) use a separate table and cursor. Core supplies the authenticated account and a mailbox specific to the login. Polls match both fields and return at most 50 envelopes, oldest first. Pages can be shorter to stay within 512 KiB. Follow `more` until it is false.
 
 Sending locks the recipient inbox until commit so concurrent sends cannot leave gaps behind a committed cursor. An identical retry from the same account and mailbox succeeds without adding a row. Changing the recipient, mailbox or ciphertext while reusing that request ID returns `conflict`.
 
@@ -54,7 +56,7 @@ Titles allow 1–128 UTF-8 bytes after trimming. Posts allow 1–4,096 UTF-8 byt
 
 ## File transfers
 
-[Upload and download](https://github.com/elsewire/protocol#attachments) use 256 KiB chunks. The first upload chunk reserves the declared size against the sender's quota under the same lock as ordinary sends. Each chunk's digest is committed before the object write so timed-out writes are safe to retry. Network I/O holds no database locks. Only the final chunk can publish the message, after verification of the full SHA-256 digest.
+[Upload and download](https://github.com/elsewire/protocol/tree/v0.7.0#attachments) use 256 KiB chunks. The first upload chunk reserves the declared size against the sender's quota under the same lock as ordinary sends. Each chunk's digest is committed before the object write so timed-out writes are safe to retry. Network I/O holds no database locks. Only the final chunk can publish the message, after verification of the full SHA-256 digest.
 
 New sessions receive attachment metadata through catch-up. A delivery confirmation does not imply a download. Only the sender and recipient can request the file through the API. Messaging checks access against the accepted message before fetching each object and verifies the chunk digest on read. Other accounts receive `not_found`.
 
@@ -62,7 +64,7 @@ Incomplete transfers expire after 24 hours of inactivity. Messaging checks for t
 
 ## Build and test
 
-Check out [server-core v0.9.0](https://github.com/elsewire/server-core/tree/v0.9.0) and [protocol v0.7.0](https://github.com/elsewire/protocol/tree/v0.7.0) alongside this repository. Use Rust 1.100.1 with Clippy, a C compiler and `protoc` 3.21.12.
+Check out [server-core v1.0.0](https://github.com/elsewire/server-core/tree/v1.0.0) and [protocol v0.7.0](https://github.com/elsewire/protocol/tree/v0.7.0) alongside this repository. Use Rust 1.100.1 with Clippy, a C compiler and `protoc` 3.21.12.
 
 ```sh
 cargo build --locked
@@ -83,11 +85,11 @@ The database test covers upgrades through schema 5, bot contact checks, update c
 )
 ```
 
-The PostgreSQL 18.7 suite passed with `READ COMMITTED`, `REPEATABLE READ` and `SERIALIZABLE` database defaults. [Delivery regressions](src/tests.rs) check that a text send blocked behind an upload with the same key returns a conflict. [Bot regressions](src/tests/bots.rs) cover blocked and repeated confirmations, a page read failing after confirmation and retries at the last usable update ID.
+The PostgreSQL 18.7 suite passed with `READ COMMITTED`, `REPEATABLE READ` and `SERIALIZABLE` database defaults. [Delivery regressions](src/tests.rs) check that a text send blocked behind an upload with the same key returns a conflict and a timed-out catch-up can replay the same page. [Bot regressions](src/tests/bots.rs) cover blocked and repeated confirmations, a page read failing after confirmation and retries at the last usable update ID.
 
 ## Configure Messaging
 
-Use [Standalone](https://github.com/elsewire/standalone) for the local demo. To run separately, set these variables and run `cargo run --locked`.
+Use [Standalone](https://github.com/elsewire/standalone/tree/v1.0.0) for the local demo. To run separately, set these variables and run `cargo run --locked`.
 
 | Variable | Purpose |
 | --- | --- |
@@ -106,6 +108,10 @@ Use [Standalone](https://github.com/elsewire/standalone) for the local demo. To 
 Use an isolated local database connection or verified TLS. When moving the service, keep the same instance name, database and bucket. Update Core's `EW_MESSAGING_URL` to match the server certificate.
 
 Messaging sets `READ COMMITTED` on each service connection before migration. Inbox transactions also request it explicitly so a writer can see reservations committed while it waited for a lock. Host, database and role defaults remain unchanged.
+
+### Upgrade to 1.0.0
+
+From 0.9.0, [upgrade all three services together](https://github.com/elsewire/standalone/tree/v1.0.0#upgrade-to-100). Keep Messaging schema 5 and Identity schema 3.
 
 ### Upgrade to 0.9.0
 
@@ -145,7 +151,7 @@ The private admin listener exposes `GET /healthz` for database connectivity. Ver
 
 Open a focused pull request with the checks you ran. Run the database test for changes to delivery, concurrency or persistence.
 
-For vulnerabilities, use **Security → Report a vulnerability** on GitHub if available. Otherwise, request a private contact from the maintainers without disclosing details publicly.
+[Report vulnerabilities privately](https://github.com/elsewire/.github/security/advisories/new). Keep sensitive details out of public issues.
 
 ## License
 
