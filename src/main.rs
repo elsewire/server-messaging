@@ -50,6 +50,23 @@ fn positive(id: u64) -> Result<i64, Fault> {
         .ok_or(Fault::Invalid)
 }
 
+// Each query after an inbox or room lock must see the preceding writer's
+// commit. A repeatable snapshot can miss a reservation or a member removal.
+const BEGIN_READ_COMMITTED: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+
+// Dropping the request future cannot interrupt a backend waiting for a lock.
+// Keep tighter operator limits and reset the local setting at transaction end.
+async fn bound_statements(tx: &mut Transaction<'_, Postgres>) -> Result<(), Fault> {
+    sqlx::query(
+        "SELECT set_config('statement_timeout', '2s', true)
+         WHERE current_setting('statement_timeout')::interval
+               NOT BETWEEN interval '1 ms' AND interval '2 s'",
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 // A sequence alone can expose a later commit before an earlier cursor.
 // Lock every affected inbox in numeric order before allocating any cursor.
 async fn lock_inbox(tx: &mut Transaction<'_, Postgres>, id: i64) -> Result<(), Fault> {
@@ -81,8 +98,18 @@ async fn lock_pair(
     sender: i64,
     target: i64,
 ) -> Result<(), Fault> {
-    lock_inbox(tx, sender.min(target)).await?;
-    lock_inbox(tx, sender.max(target)).await
+    bound_statements(tx).await?;
+    // The second lock consumes the first lock's row, forcing a consistent
+    // acquisition order even when two peers send in opposite directions.
+    sqlx::query(
+        "WITH lower_inbox AS MATERIALIZED (SELECT pg_advisory_xact_lock($1))
+         SELECT pg_advisory_xact_lock($2) FROM lower_inbox",
+    )
+    .bind(sender.min(target))
+    .bind(sender.max(target))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 impl Store {
@@ -201,21 +228,10 @@ impl Store {
         {
             return Err(Fault::Invalid);
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with(BEGIN_READ_COMMITTED).await?;
         lock_pair(&mut tx, sender, target).await?;
         if bot == BotRole::Sender {
             bot::require_contact(&mut tx, sender, target).await?;
-        }
-        // Upload reservations and plain messages share a sender's retry namespace.
-        if sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM uploads WHERE sender=$1 AND request_id=$2)",
-        )
-        .bind(sender)
-        .bind(&send.request_id)
-        .fetch_one(&mut *tx)
-        .await?
-        {
-            return Err(Fault::Conflict);
         }
         self.accept(
             tx,
@@ -248,12 +264,16 @@ impl Store {
             send,
         } = direct;
         let attachment = upload.as_ref().map(|(_, file)| file.encode_to_vec());
-        // Only a new message emits events. Return the inserted row directly so a
-        // normal send needs no follow-up read while both inbox locks are held.
+        // The sender lock serializes new upload reservations with plain sends.
+        // Check the shared namespace in the insert and skip visible retries
+        // before consuming a message ID. Only a new message emits events.
         let inserted = sqlx::query(
             "WITH accepted AS (
                 INSERT INTO messages (sender,recipient,sender_username,recipient_username,request_id,body,attachment)
-                VALUES ($1,$2,$3,$4,$5,$6,$7)
+                SELECT $1,$2,$3,$4,$5,$6,$7
+                WHERE ($7::bytea IS NOT NULL OR NOT EXISTS (
+                    SELECT FROM uploads WHERE sender=$1 AND request_id=$5))
+                  AND NOT EXISTS (SELECT FROM messages WHERE sender=$1 AND request_id=$5)
                 ON CONFLICT (sender,request_id) DO NOTHING RETURNING *
              ), posted AS (
                 INSERT INTO inbox_events (account,message_id,delivery)
@@ -282,8 +302,9 @@ impl Store {
             )
             .bind(sender)
             .bind(&send.request_id)
-            .fetch_one(&mut *tx)
-            .await?;
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Fault::Conflict)?;
             let previous = self.message(&row)?;
             if previous.text != send.text
                 || previous.recipient != send.recipient
@@ -293,19 +314,17 @@ impl Store {
             }
             previous
         };
-        if bot != BotRole::Neither {
-            // The last representable integer is reserved for offset = update_id + 1.
-            if message.message_id >= server_runtime::bot::MAX_ID {
-                return Err(Fault::Unavailable);
-            }
-            if bot == BotRole::Recipient && inserted.is_some() {
-                sqlx::query("INSERT INTO bot_updates (bot,sender,message_id) VALUES ($1,$2,$3)")
-                    .bind(target)
-                    .bind(sender)
-                    .bind(positive(message.message_id)?)
-                    .execute(&mut *tx)
-                    .await?;
-            }
+        // The last representable integer is reserved for offset = update_id + 1.
+        if bot != BotRole::Neither && message.message_id >= server_runtime::bot::MAX_ID {
+            return Err(Fault::Unavailable);
+        }
+        if bot == BotRole::Recipient && inserted.is_some() {
+            sqlx::query("INSERT INTO bot_updates (bot,sender,message_id) VALUES ($1,$2,$3)")
+                .bind(target)
+                .bind(sender)
+                .bind(positive(message.message_id)?)
+                .execute(&mut *tx)
+                .await?;
         }
         if let (Some((id, _)), Some(_)) = (upload, &inserted) {
             // Publish the verified final chunk and both inbox events together.
@@ -359,7 +378,8 @@ impl Store {
     }
 
     async fn deliver(&self, actor: i64, id: i64) -> Reply {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with(BEGIN_READ_COMMITTED).await?;
+        bound_statements(&mut tx).await?;
         // Confirmations append only to the sender's inbox. Acquire its lock in
         // the ownership check, before the next statement allocates a cursor.
         sqlx::query(

@@ -140,8 +140,10 @@ pub(super) async fn exercise() {
     assert!(page[1].cursor > page[0].cursor);
     assert_eq!(page[1].message.as_ref().unwrap().text, "second");
     assert_eq!(updates(&store, 600, 0, 1).await, page[..1]);
+    failed_page(&store, &page).await;
     assert_eq!(updates(&store, 600, page[1].cursor, 100).await, page[1..]);
     assert_eq!(updates(&store, 600, page[0].cursor, 100).await, page[1..]);
+    blocked_inbox(&store, &page).await;
     assert!(updates(&store, 600, MAX_ID, 100).await.is_empty());
     store.pool.close().await;
 
@@ -204,6 +206,61 @@ pub(super) async fn exercise() {
     store.pool.close().await;
 }
 
+async fn failed_page(store: &Store, page: &[Event]) {
+    // Break only the next page's decoding. The submitted confirmation must
+    // survive the failed read, and a zero-offset retry must still see that page.
+    let second = page[1].cursor;
+    sqlx::query("UPDATE messages SET attachment=$1 WHERE id=$2")
+        .bind([0xff_u8].as_slice())
+        .bind(second as i64)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.bot(poll(600, second, 100)).await,
+        Err(Fault::Unavailable)
+    );
+    sqlx::query("UPDATE messages SET attachment=NULL WHERE id=$1")
+        .bind(second as i64)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(updates(store, 600, 0, 100).await, page[1..]);
+}
+
+async fn blocked_inbox(store: &Store, page: &[Event]) {
+    let mut lock = store.pool.begin().await.unwrap();
+    lock_inbox(&mut lock, 600).await.unwrap();
+    sqlx::query("SET LOCAL statement_timeout = '500ms'")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    bound_statements(&mut lock).await.unwrap();
+    let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+    assert_eq!(timeout, "500ms");
+    // Replaying the exact confirmed offset must stay read-only. A later
+    // confirmation and a new send must both wait for this same inbox.
+    let operations = async {
+        let replay = updates(store, 600, page[0].cursor + 1, 100).await;
+        assert_eq!(replay, page[1..]);
+        tokio::join!(
+            store.bot(poll(600, MAX_ID, 100)),
+            store.dispatch(incoming(504, 600, "blocked", 9)),
+        )
+    };
+    let (confirmation, send) = tokio::time::timeout(std::time::Duration::from_secs(5), operations)
+        .await
+        .expect("database waits must end while the lock is held");
+    assert_eq!(confirmation, Err(Fault::Unavailable));
+    assert_eq!(send, Err(Fault::Unavailable));
+    lock.rollback().await.unwrap();
+    assert_eq!(updates(store, 600, 0, 100).await, page[1..]);
+    assert!(read(store, 504, 0).await.events.is_empty());
+}
+
 async fn page_boundaries(store: &Store) {
     let text = "é".repeat(2048);
     for key in 1..=101 {
@@ -230,7 +287,16 @@ async fn page_boundaries(store: &Store) {
         .execute(&store.pool)
         .await
         .unwrap();
-    store.dispatch(incoming(501, 602, "last", 3)).await.unwrap();
+    let last = incoming(501, 602, "last", 3);
+    let accepted = store.dispatch(last.clone()).await.unwrap();
+    assert_eq!(store.dispatch(last).await.unwrap(), accepted);
+    let allocated: i64 = sqlx::query_scalar(
+        "SELECT pg_sequence_last_value(pg_get_serial_sequence('messages','id')::regclass)",
+    )
+    .fetch_one(&store.pool)
+    .await
+    .unwrap();
+    assert_eq!(allocated, (MAX_ID - 1) as i64);
     assert_eq!(updates(store, 602, 0, 1).await[0].cursor, MAX_ID - 1);
     assert!(updates(store, 602, MAX_ID, 1).await.is_empty());
     assert_eq!(
