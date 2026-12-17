@@ -46,12 +46,27 @@ impl Store {
         send: SecretSend,
     ) -> Reply {
         let mut tx = self.pool.begin().await?;
+        // A dropped HTTP future alone cannot release a backend waiting for a
+        // lock. Bound each statement in PostgreSQL and keep tighter site limits.
+        sqlx::query(
+            "SELECT set_config('statement_timeout', '2s', true)
+             WHERE current_setting('statement_timeout')::interval
+                   NOT BETWEEN interval '1 ms' AND interval '2 s'",
+        )
+        .execute(&mut *tx)
+        .await?;
         // Only the recipient polls these IDs. Serialize allocation with commit
         // for its inbox so a page can never skip a slower, lower ID.
         lock_inbox(&mut tx, target).await?;
+        // Skip visible retries before allocating a global sequence number.
+        // Different target locks can still race, so keep the unique constraint
+        // and compare against the winner in a fresh statement snapshot below.
         let result = sqlx::query(
             "INSERT INTO secret_envelopes (sender, sender_mailbox, request_id, recipient, recipient_mailbox, ciphertext)
-             VALUES ($1,$2,$3,$4,$5,$6)
+             SELECT $1,$2,$3,$4,$5,$6
+             WHERE NOT EXISTS (
+                 SELECT FROM secret_envelopes WHERE sender=$1 AND sender_mailbox=$2 AND request_id=$3
+             )
              ON CONFLICT (sender,sender_mailbox,request_id) DO NOTHING",
         )
         .bind(actor)
