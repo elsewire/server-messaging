@@ -1,5 +1,6 @@
 use super::*;
 mod rooms;
+mod secret;
 use sha2::{Digest, Sha256};
 
 fn media_store() -> media::Media {
@@ -147,6 +148,17 @@ async fn durable_retry_delivery_and_isolation() {
         Err(Fault::Conflict)
     );
     store.pool.close().await;
+    let previous = Store {
+        instance: "test.invalid".into(),
+        media: media_store(),
+        pool: database_with_migrations("messaging", &SCHEMAS[..3])
+            .await
+            .unwrap(),
+    };
+    rooms::exercise(&previous).await;
+    let owned_rooms = rooms::list(&previous, 1).await;
+    assert!(!owned_rooms.is_empty());
+    previous.pool.close().await;
     let store = Store {
         instance: "test.invalid".into(),
         media: media_store(),
@@ -155,7 +167,7 @@ async fn durable_retry_delivery_and_isolation() {
             .unwrap(),
     };
     assert!(
-        database_with_migrations("messaging", &SCHEMAS[..2])
+        database_with_migrations("messaging", &SCHEMAS[..3])
             .await
             .is_err()
     );
@@ -164,7 +176,8 @@ async fn durable_retry_delivery_and_isolation() {
         files.events[0].message.as_ref().unwrap().attachment,
         upload(1, 0).attachment
     );
-    rooms::exercise(&store).await;
+    assert_eq!(rooms::list(&store, 1).await, owned_rooms);
+    secret::exercise(&store).await;
     let batch = read(&store, 2, 0).await;
     assert!(!batch.more);
     assert_eq!(batch.events[0].message.as_ref(), Some(&msg));

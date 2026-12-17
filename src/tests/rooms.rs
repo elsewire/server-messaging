@@ -97,7 +97,7 @@ fn room_list(reply: Reply) -> Vec<api::Room> {
     result.rooms
 }
 
-async fn list(store: &Store, actor: u64) -> Vec<api::Room> {
+pub(super) async fn list(store: &Store, actor: u64) -> Vec<api::Room> {
     room_list(store.dispatch(request(actor, Action::List(Empty {}))).await)
 }
 
