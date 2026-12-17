@@ -1,10 +1,10 @@
 # Elsewire Messaging
 
-Messaging stores direct messages, inbox events, private groups, channels and Secret Chat envelopes in PostgreSQL for a single Elsewire 0.7.0 instance. File contents live in a private S3-compatible bucket. The operator can read cloud messages, usernames and attachments.
+Messaging stores direct messages, inbox events, private groups, channels and Secret Chat envelopes in PostgreSQL for a single Elsewire 0.8.0 instance. File contents live in a private S3-compatible bucket. The operator can read cloud messages, usernames and attachments.
 
 Messaging trusts participant IDs from [Core](https://github.com/elsewire/server-core) over mutual TLS at `POST /v1`. Issue client certificates only to Core. Messaging receives no session tokens.
 
-[Voice calls](https://github.com/elsewire/server-core/tree/v0.7.0#voice-relay) stay outside Messaging. Core holds signaling and relayed audio packets in memory. Calls create no envelope rows, inbox events, delivery receipts or objects in the bucket.
+[Voice calls](https://github.com/elsewire/server-core/tree/v0.8.0#voice-relay) stay outside Messaging. Core holds signaling and relayed audio packets in memory. Calls create no envelope rows, inbox events, delivery receipts or objects in the bucket.
 
 ## Delivery contract
 
@@ -13,6 +13,12 @@ A cloud text send contains an instance-qualified recipient, 1–4,096 UTF-8 byte
 A single SQL statement writes a new message and both inbox events. Acceptance follows commit. Writers lock the affected inboxes in numeric order before assigning cursors. This prevents a catch-up page from skipping a concurrent commit. Catch-up returns up to 100 events, default 50. Apply events by message ID and advance the cursor in the same client transaction.
 
 Only the recipient can confirm delivery. Its first confirmation adds a delivery event to the sender's stream. Retries have no further effect. A replay may already reflect delivery. A delivery confirmation does not indicate that the message was read.
+
+## Bot delivery
+
+Core calls `POST /internal/bot` over mutual TLS with verified local profiles. Each incoming direct cloud text to a bot creates the message, both inbox events and one update in the same transaction. The first message permits replies to that sender from that bot. Files, outgoing replies and receipts never enter the feed. Acknowledging an update keeps both the contact permission and history.
+
+[Poll and retry rules](https://github.com/elsewire/standalone/blob/v0.8.0/BOTS.md#receive-and-reply) apply across all consumers of a bot. Update IDs are increasing message IDs with possible gaps. A positive offset confirms existing updates below it under the inbox lock. Confirmation commits before fetching the next page, even if the read later fails. A zero offset reads up to 100 unconfirmed updates without writing. Polls generate no delivery receipts. Core handles waits between reads.
 
 ## Secret Chats
 
@@ -54,7 +60,7 @@ Incomplete transfers expire after 24 hours of inactivity. Messaging checks for t
 
 ## Build and test
 
-Check out [server-core](https://github.com/elsewire/server-core) and [protocol](https://github.com/elsewire/protocol) alongside this repository at the same version. Use Rust 1.100.1 with Clippy, a C compiler and `protoc` 3.21.12.
+Check out [server-core v0.8.0](https://github.com/elsewire/server-core/tree/v0.8.0) and [protocol v0.7.0](https://github.com/elsewire/protocol/tree/v0.7.0) alongside this repository. Use Rust 1.100.1 with Clippy, a C compiler and `protoc` 3.21.12.
 
 ```sh
 cargo build --locked
@@ -62,7 +68,7 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The database test covers upgrades through schema 4, mailbox isolation, retry conflicts, reconnects, cursor ordering, quota, expiration, room permissions and concurrent membership changes. It uses an in-memory object store. Exercise a real S3 backend with Standalone. Use a fresh disposable PostgreSQL database on a local socket. The example assumes the current PostgreSQL role and the default socket directory.
+The database test covers upgrades through schema 5, bot contact checks, update confirmations, mailbox isolation, retry conflicts, reconnects, cursor ordering, quota, expiration, room permissions and concurrent membership changes. It uses an in-memory object store. Exercise a real S3 backend with Standalone. Use a fresh disposable PostgreSQL database on a local socket. The example assumes the current PostgreSQL role and the default socket directory.
 
 ```sh
 (
@@ -94,6 +100,10 @@ Use [Standalone](https://github.com/elsewire/standalone) for the local demo. To 
 | `EW_BIND`, `EW_ADMIN_BIND` | Private mTLS and HTTP admin listeners, default `127.0.0.1:8080` and `127.0.0.1:9090` |
 
 Use an isolated local database connection or verified TLS. When moving the service, keep the same instance name, database and bucket. Update Core's `EW_MESSAGING_URL` to match the server certificate.
+
+### Upgrade to 0.8.0
+
+From 0.7.0, verify a consistent backup and [migrate the full stack](https://github.com/elsewire/standalone/tree/v0.8.0#upgrade-to-080) during downtime. The [schema 5 migration](migrations/0005_bots.sql) adds an empty feed, contact index and confirmation table. No history is imported. Identity moves to schema 3. Mixed service versions can miss bot updates. Restoring an older release requires restoring the matching data.
 
 ### Upgrade to 0.7.0
 
@@ -129,4 +139,4 @@ For vulnerabilities, use **Security → Report a vulnerability** on GitHub if av
 
 ## License
 
-Code uses [AGPL-3.0-only](LICENSE). Documentation uses [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Elsewire branding is reserved.
+Elsewire is a project by **Zero HQ**. Code uses [AGPL-3.0-only](LICENSE). Documentation uses [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Elsewire branding is reserved.

@@ -14,6 +14,7 @@ use std::{
     time::Instant,
 };
 
+mod bot;
 mod media;
 mod rooms;
 mod secret;
@@ -59,9 +60,17 @@ async fn lock_inbox(tx: &mut Transaction<'_, Postgres>, id: i64) -> Result<(), F
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BotRole {
+    Neither,
+    Sender,
+    Recipient,
+}
+
 struct Direct {
     sender: i64,
     target: i64,
+    bot: BotRole,
     from: String,
     to: String,
     send: api::Send,
@@ -119,6 +128,7 @@ impl Store {
         let Parties {
             actor,
             recipient,
+            recipient_is_bot,
             error,
         } = envelope.parties.ok_or(Fault::Unauthenticated)?;
         if error.is_some() {
@@ -126,6 +136,9 @@ impl Store {
         }
         let actor = actor.ok_or(Fault::Unauthenticated)?;
         let sender = self.local_id(actor.account.as_ref())?;
+        if recipient_is_bot && !matches!(request.op, Some(Op::Send(_))) {
+            return Err(Fault::Forbidden);
+        }
         match request.op {
             Some(Op::Secret(input)) => self.secret(sender, recipient, input).await,
             Some(Op::Community(input)) => {
@@ -134,41 +147,14 @@ impl Store {
             }
             Some(Op::Send(send)) => {
                 let peer = recipient.ok_or(Fault::NotFound)?;
-                let target = self.local_id(peer.account.as_ref())?;
-                if send.recipient != peer.account
-                    || sender == target
-                    || send.request_id.len() != 16
-                    || send.text.trim().is_empty()
-                    || send.text.len() > 4096
-                    || send.text.contains('\0')
-                {
-                    return Err(Fault::Invalid);
-                }
-                let mut tx = self.pool.begin().await?;
-                lock_pair(&mut tx, sender, target).await?;
-                // Upload reservations and plain messages share a sender's retry namespace.
-                if sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM uploads WHERE sender=$1 AND request_id=$2)",
-                )
-                .bind(sender)
-                .bind(&send.request_id)
-                .fetch_one(&mut *tx)
-                .await?
-                {
-                    return Err(Fault::Conflict);
-                }
-                self.accept(
-                    tx,
-                    Direct {
-                        sender,
-                        target,
-                        from: actor.username,
-                        to: peer.username,
-                        send,
-                    },
-                    None,
-                )
-                .await
+                let bot = if recipient_is_bot {
+                    BotRole::Recipient
+                } else {
+                    BotRole::Neither
+                };
+                self.send_text(sender, actor.username, peer, send, bot)
+                    .await
+                    .map(Outcome::Accepted)
             }
             Some(Op::Upload(upload)) => {
                 let peer = recipient.ok_or(Fault::NotFound)?;
@@ -186,16 +172,77 @@ impl Store {
         }
     }
 
+    async fn send_text(
+        &self,
+        sender: i64,
+        from: String,
+        peer: api::Profile,
+        send: api::Send,
+        bot: BotRole,
+    ) -> Result<api::Message, Fault> {
+        let invalid_peer = if bot == BotRole::Sender {
+            Fault::Forbidden
+        } else {
+            Fault::Invalid
+        };
+        let target = self
+            .local_id(peer.account.as_ref())
+            .map_err(|_| invalid_peer)?;
+        if send.recipient != peer.account
+            || sender == target
+            || (bot != BotRole::Neither && sender.max(target) as u64 > server_runtime::bot::MAX_ID)
+        {
+            return Err(invalid_peer);
+        }
+        if send.request_id.len() != 16
+            || send.text.trim().is_empty()
+            || send.text.len() > 4096
+            || send.text.contains('\0')
+        {
+            return Err(Fault::Invalid);
+        }
+        let mut tx = self.pool.begin().await?;
+        lock_pair(&mut tx, sender, target).await?;
+        if bot == BotRole::Sender {
+            bot::require_contact(&mut tx, sender, target).await?;
+        }
+        // Upload reservations and plain messages share a sender's retry namespace.
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM uploads WHERE sender=$1 AND request_id=$2)",
+        )
+        .bind(sender)
+        .bind(&send.request_id)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(Fault::Conflict);
+        }
+        self.accept(
+            tx,
+            Direct {
+                sender,
+                target,
+                bot,
+                from,
+                to: peer.username,
+                send,
+            },
+            None,
+        )
+        .await
+    }
+
     async fn accept(
         &self,
         mut tx: Transaction<'_, Postgres>,
         direct: Direct,
         upload: Option<(i64, api::Attachment)>,
-    ) -> Reply {
+    ) -> Result<api::Message, Fault> {
         let started = Instant::now();
         let Direct {
             sender,
             target,
+            bot,
             from,
             to,
             send,
@@ -246,6 +293,20 @@ impl Store {
             }
             previous
         };
+        if bot != BotRole::Neither {
+            // The last representable integer is reserved for offset = update_id + 1.
+            if message.message_id >= server_runtime::bot::MAX_ID {
+                return Err(Fault::Unavailable);
+            }
+            if bot == BotRole::Recipient && inserted.is_some() {
+                sqlx::query("INSERT INTO bot_updates (bot,sender,message_id) VALUES ($1,$2,$3)")
+                    .bind(target)
+                    .bind(sender)
+                    .bind(positive(message.message_id)?)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
         if let (Some((id, _)), Some(_)) = (upload, &inserted) {
             // Publish the verified final chunk and both inbox events together.
             let linked = sqlx::query(
@@ -268,7 +329,7 @@ impl Store {
         } else {
             RETRIES.fetch_add(1, Relaxed);
         }
-        Ok(Outcome::Accepted(message))
+        Ok(message)
     }
 
     async fn catch_up(&self, actor: i64, query: api::CatchUp) -> Reply {
@@ -345,6 +406,7 @@ const SCHEMAS: &[&str] = &[
     include_str!("../migrations/0002_media.sql"),
     include_str!("../migrations/0003_rooms.sql"),
     include_str!("../migrations/0004_secret.sql"),
+    include_str!("../migrations/0005_bots.sql"),
 ];
 
 #[tokio::main]
@@ -357,6 +419,7 @@ async fn main() -> io::Result<()> {
     tokio::spawn(store.clone().expire_uploads());
     let app = Router::new()
         .route("/v1", post(endpoint))
+        .route(server_runtime::bot::PATH, post(bot::endpoint))
         .with_state(store.clone());
     serve_private(app, store.pool, metrics).await
 }
