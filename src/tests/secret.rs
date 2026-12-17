@@ -179,6 +179,9 @@ pub(super) async fn exercise(store: &Store) {
     assert_eq!(send(3, envelope(1)).await, ack);
     let next = poll(store, 42, 2, first.id).await;
     assert_eq!(next.envelopes.len(), 1);
+    // In this isolated database, neither committed retries nor rejected
+    // changes to the first envelope should have consumed visible IDs.
+    assert_eq!(next.envelopes[0].id, first.id + 1);
     assert_eq!(next.envelopes[0].sender_mailbox, vec![3; 32]);
 
     for key in 2..=50 {
@@ -213,4 +216,23 @@ pub(super) async fn exercise(store: &Store) {
             + poll(store, 43, 2, 0).await.envelopes.len(),
         1
     );
+
+    // Keep the lock held past the database deadline. Once it is released,
+    // the timed-out request must not appear ahead of the explicit retry.
+    let mut lock = store.pool.begin().await.unwrap();
+    lock_inbox(&mut lock, 42).await.unwrap();
+    let retry = SecretSend {
+        recipient_mailbox: vec![4; 32],
+        ..envelope(52)
+    };
+    let blocked = tokio::time::timeout(std::time::Duration::from_secs(5), send(1, retry.clone()))
+        .await
+        .expect("blocked send must release its database connection");
+    assert_eq!(blocked, Err(Fault::Unavailable));
+    lock.rollback().await.unwrap();
+    assert!(poll(store, 42, 4, 0).await.envelopes.is_empty());
+    assert_eq!(send(1, retry).await, ack);
+    let recovered = poll(store, 42, 4, 0).await;
+    assert_eq!(recovered.envelopes.len(), 1);
+    assert_eq!(recovered.envelopes[0].request_id, vec![52; 16]);
 }
