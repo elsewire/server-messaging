@@ -54,6 +54,23 @@ async fn read(store: &Store, actor: i64, after: u64) -> Batch {
     batch
 }
 
+async fn blocked_catch_up(store: &Store, actor: i64, expected: Batch) {
+    let mut tx = store.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE inbox_events IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        store.catch_up(actor, api::CatchUp { after: 0, limit: 1 }),
+    )
+    .await
+    .expect("catch-up still waiting for the inbox table");
+    assert_eq!(result, Err(Fault::Unavailable));
+    tx.rollback().await.unwrap();
+    assert_eq!(read(store, actor, 0).await, expected);
+}
+
 #[test]
 fn positive_database_ids_only() {
     assert_eq!(positive(0), Err(Fault::Invalid));
@@ -131,6 +148,7 @@ async fn durable_retry_delivery_and_isolation() {
             .attachment
             .is_none()
     );
+    blocked_catch_up(&store, 100, legacy).await;
     media_flow(&store).await;
     pending_reservation(&store).await;
     let (a, b) = tokio::join!(
