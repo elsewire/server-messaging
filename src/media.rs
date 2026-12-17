@@ -133,6 +133,7 @@ impl Store {
         // Only a new request ID competes with text sends. Subsequent
         // chunks serialize on their upload row, leaving the inbox free.
         if part.offset == 0 {
+            bound_statements(tx).await?;
             lock_inbox(tx, sender).await?;
         }
         let attachment = file.encode_to_vec();
@@ -206,7 +207,7 @@ impl Store {
         let mut hash = Sha256::new();
         hash.update(&part.data);
         let digest = hash.clone().finalize();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with(BEGIN_READ_COMMITTED).await?;
         let row = self.reserve(&mut tx, sender, target, &part, file).await?;
         let id: i64 = row.try_get("id")?;
         let received: i64 = row.try_get("received")?;
@@ -304,7 +305,7 @@ impl Store {
             }
             return ok();
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with(BEGIN_READ_COMMITTED).await?;
         lock_pair(&mut tx, sender, target).await?;
         let file = part.attachment.take().ok_or(Fault::Invalid)?;
         let send = api::Send {
