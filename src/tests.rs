@@ -1,4 +1,5 @@
 use super::*;
+mod bots;
 mod rooms;
 mod secret;
 use sha2::{Digest, Sha256};
@@ -25,6 +26,7 @@ fn user(id: u64) -> api::Profile {
 fn send(from: u64, to: u64, text: &str, key: u8) -> Forward {
     Forward {
         parties: Some(Parties {
+            recipient_is_bot: false,
             actor: Some(user(from)),
             recipient: Some(user(to)),
             error: None,
@@ -162,7 +164,7 @@ async fn durable_retry_delivery_and_isolation() {
     let store = Store {
         instance: "test.invalid".into(),
         media: media_store(),
-        pool: database_with_migrations("messaging", SCHEMAS)
+        pool: database_with_migrations("messaging", &SCHEMAS[..4])
             .await
             .unwrap(),
     };
@@ -245,6 +247,8 @@ async fn durable_retry_delivery_and_isolation() {
         read(&store, 1, second.events[0].cursor).await.events.len(),
         1
     );
+    store.pool.close().await;
+    bots::exercise().await;
 }
 
 fn upload(id: u8, offset: u64) -> api::Upload {

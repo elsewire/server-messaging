@@ -46,6 +46,7 @@ fn request(actor: u64, mailbox: u8, action: Action) -> Forward {
     };
     Forward {
         parties: Some(Parties {
+            recipient_is_bot: false,
             actor: Some(user(actor)),
             recipient,
             error: None,
