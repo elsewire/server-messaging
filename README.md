@@ -1,8 +1,10 @@
 # Elsewire Messaging
 
-Messaging stores direct messages, inbox events, private groups, channels and Secret Chat envelopes in PostgreSQL for a single Elsewire 0.6.0 instance. File contents live in a private S3-compatible bucket. The operator can read cloud messages, usernames and attachments.
+Messaging stores direct messages, inbox events, private groups, channels and Secret Chat envelopes in PostgreSQL for a single Elsewire 0.7.0 instance. File contents live in a private S3-compatible bucket. The operator can read cloud messages, usernames and attachments.
 
 Messaging trusts participant IDs from [Core](https://github.com/elsewire/server-core) over mutual TLS at `POST /v1`. Issue client certificates only to Core. Messaging receives no session tokens.
+
+[Voice calls](https://github.com/elsewire/server-core/tree/v0.7.0#voice-relay) stay outside Messaging. Core holds signaling and relayed audio packets in memory. Calls create no envelope rows, inbox events, delivery receipts or objects in the bucket.
 
 ## Delivery contract
 
@@ -17,6 +19,10 @@ Only the recipient can confirm delivery. Its first confirmation adds a delivery 
 [Secret Chat envelopes](https://github.com/elsewire/protocol#secret-chats) use a separate table and cursor. Core supplies the authenticated account and a mailbox specific to the login. Polls match both fields and return at most 50 envelopes, oldest first. Pages can be shorter to stay within 512 KiB. Follow `more` until it is false.
 
 Sending locks the recipient inbox until commit so concurrent sends cannot leave gaps behind a committed cursor. An identical retry from the same account and mailbox succeeds without adding a row. Changing the recipient, mailbox or ciphertext while reusing that request ID returns `conflict`.
+
+Secret Chat sends cap each database statement after transaction start at two seconds and preserve shorter operator timeouts. If a lock wait times out, the service returns `unavailable`. Retry from the same login with the original request ID and ciphertext. Keep database parameter values out of logs, including on errors.
+
+Envelope IDs come from an instance-wide sequence. Already visible retries skip allocation. Concurrent conflicts and rollbacks can still leave gaps. Treat IDs as cursors only. Differences between IDs can reveal activity elsewhere on the instance.
 
 Clients encrypt and authenticate the contents. The service sees participant IDs, mailbox addresses, request IDs, envelope sizes and traffic timing. It accepts opaque data for any correctly sized mailbox on a valid peer account, including an expired address. Acceptance confirms storage only. Server-side revocation or expiry blocks new authorizations for that login. Envelopes remain in PostgreSQL and backups. This preview has no automatic expiry or envelope storage quota.
 
@@ -88,6 +94,10 @@ Use [Standalone](https://github.com/elsewire/standalone) for the local demo. To 
 | `EW_BIND`, `EW_ADMIN_BIND` | Private mTLS and HTTP admin listeners, default `127.0.0.1:8080` and `127.0.0.1:9090` |
 
 Use an isolated local database connection or verified TLS. When moving the service, keep the same instance name, database and bucket. Update Core's `EW_MESSAGING_URL` to match the server certificate.
+
+### Upgrade to 0.7.0
+
+From 0.6.0, keep Messaging schema 4 and Identity schema 2. Back up the stack and follow the [Standalone binary switch](https://github.com/elsewire/standalone/tree/v0.7.0#upgrade-to-070). For older deployments, complete the applicable migrations below first.
 
 ### Upgrade to 0.6.0
 
